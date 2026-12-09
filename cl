@@ -1,35 +1,21 @@
 #!/usr/bin/env python3
-"""cl - CLI for your Render browser.
-Setup:  export BROWSER_URL=https://your-app.onrender.com  BROWSER_KEY=your-secret
+"""cl - CLI for your Render browser. Auto-solves Cloudflare on moon.com.
 Usage:
-  cl goto https://example.com        # auto-solves CF (moon.com forced)
-  cl open https://moon.com/ [f.png]  # goto + settle + screenshot
-  cl debug                    # memory + last error + proxy + solver state
-  cl elements                 # list clickable things with ids
-  cl click 5                  # click by id
-  cl click --text "Sign in"   # click by visible text
-  cl click --xy 400 300
-  cl type 3 "hello" [--enter]
-  cl press Enter
-  cl scroll [dy]
-  cl back
-  cl text                     # page text
-  cl shot [file.png] [--full] # screenshot -> file (default shot.png)
-  cl ext add file.crx        # upload + install an extension (.crx or .zip)
-  cl ext list
-  cl ext remove name
-  cl proxy set <proxy>       # http://user:pass@host:port | host:port:user:pass
-  cl proxy reset             # drop the proxy, relaunch on host IP
-  cl solve-iuam <url> [proxy] [--no-apply]  # cf_clearance; proxy pins the IP
+  cl goto moon.com            # auto-solves CF, fails loudly if not cleared
+  cl open moon.com [f.png]    # goto + settle + screenshot
+  cl debug / elements / text / shot [f.png] [--full]
+  cl click <id> | --text "x" | --xy X Y
+  cl type <id|selector> "text" [--enter]
+  cl press Enter / scroll [dy] / back
+  cl ext add f.crx / ext list / ext remove name
+  cl proxy set <proxy> / proxy reset
+  cl solve-iuam <url> [proxy] [--no-apply]
   cl solve-turnstile <sitekey> <url> [--no-inject]
-  cl turnstile <sitekey> <url> [--no-inject]   # alias
 """
 import sys, os, json, time, urllib.request, urllib.parse, urllib.error
 
-URL = os.environ.get("BROWSER_URL", "").rstrip("/")
-KEY = os.environ.get("BROWSER_KEY", "")
-if not URL or not KEY:
-    sys.exit("Set BROWSER_URL and BROWSER_KEY")
+URL = "https://browser-agent-upload-sg.onrender.com"          # <-- edit this one line
+KEY = "sk-br-7c4f1a92d38b6e05a1f7c2d94e8b3a61"
 
 
 def call(method, path, body=None, raw=False, raw_body=None):
@@ -38,7 +24,7 @@ def call(method, path, body=None, raw=False, raw_body=None):
     else:
         data, ctype = (json.dumps(body).encode() if body is not None else None), "application/json"
     req = urllib.request.Request(
-        URL + path, method=method, data=data,
+        URL.rstrip("/") + path, method=method, data=data,
         headers={"Authorization": f"Bearer {KEY}", "Content-Type": ctype})
     try:
         with urllib.request.urlopen(req, timeout=180) as r:
@@ -51,23 +37,19 @@ def call(method, path, body=None, raw=False, raw_body=None):
 
 
 def need(n, usage):
-    """Exit with usage if fewer than n positional args were supplied."""
     if len(a) < n:
         sys.exit(f"Usage: {usage}")
 
 
 def norm_url(u):
-    """moon.com -> https://moon.com/ ; leave real schemes alone."""
     return u if "://" in u else "https://" + u
 
 
 def gate(res):
-    """Fail loudly when the page is still behind a challenge."""
     if res.get("cleared") is False:
-        sys.stderr.write(
-            "NOT cleared - still on the challenge page.\n"
-            "  -> set a residential proxy: cl proxy set http://user:pass@host:port\n"
-            "  -> check solver:            cl debug\n")
+        sys.stderr.write("NOT cleared - still on the challenge page.\n"
+                         "  -> cl proxy set http://user:pass@host:port\n"
+                         "  -> cl debug\n")
         sys.exit(1)
     return res
 
@@ -86,16 +68,15 @@ elif c == "open":
     f = files[0] if files else "shot.png"
     gate(call("POST", "/goto", {"url": norm_url(a[1])}))
     time.sleep(1.5)
-    data = call("GET", "/screenshot", raw=True)
     with open(f, "wb") as fh:
-        fh.write(data)
+        fh.write(call("GET", "/screenshot", raw=True))
     out = {"saved": f}
 elif c == "debug":
     out = call("GET", "/debug")
 elif c == "elements":
     out = call("GET", "/elements")
 elif c == "click":
-    need(2, "cl click <id> | cl click --text <text> | cl click --xy <x> <y>")
+    need(2, "cl click <id> | --text <text> | --xy <x> <y>")
     if a[1] == "--text":
         need(3, "cl click --text <text>")
         out = call("POST", "/click", {"text": a[2]})
@@ -122,9 +103,8 @@ elif c == "text":
 elif c == "shot":
     files = [x for x in a[1:] if not x.startswith("--")]
     f = files[0] if files else "shot.png"
-    data = call("GET", "/screenshot" + ("?full=1" if "--full" in a else ""), raw=True)
     with open(f, "wb") as fh:
-        fh.write(data)
+        fh.write(call("GET", "/screenshot" + ("?full=1" if "--full" in a else ""), raw=True))
     out = {"saved": f}
 elif c == "ext":
     sub = a[1] if len(a) > 1 else "list"
@@ -159,9 +139,7 @@ elif c == "solve-iuam":
 elif c in ("solve-turnstile", "turnstile"):
     need(3, "cl solve-turnstile <sitekey> <url> [--no-inject]")
     out = call("POST", "/solve-turnstile", {
-        "sitekey": a[1],
-        "url": norm_url(a[2]),
-        "inject": "--no-inject" not in a,
+        "sitekey": a[1], "url": norm_url(a[2]), "inject": "--no-inject" not in a,
     })
 else:
     sys.exit(__doc__)
