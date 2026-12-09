@@ -17,6 +17,8 @@ Usage:
   cl ext add file.crx        # upload + install an extension (.crx or .zip)
   cl ext list
   cl ext remove name
+  cl solve-turnstile <sitekey> <url> [--no-inject]
+  cl turnstile <sitekey> <url> [--no-inject]   # alias
 """
 import sys, os, json, urllib.request, urllib.parse
 
@@ -44,21 +46,33 @@ a = sys.argv[1:]
 if not a: sys.exit(__doc__)
 c = a[0]
 out = None
-if c == "goto":      out = call("POST", "/goto", {"url": a[1]})
-elif c == "debug":   out = call("GET", "/debug")
-elif c == "elements":out = call("GET", "/elements")
+
+if c == "goto":
+    out = call("POST", "/goto", {"url": a[1]})
+elif c == "debug":
+    out = call("GET", "/debug")
+elif c == "elements":
+    out = call("GET", "/elements")
 elif c == "click":
-    if a[1] == "--text":  out = call("POST", "/click", {"text": a[2]})
-    elif a[1] == "--xy":  out = call("POST", "/click", {"x": int(a[2]), "y": int(a[3])})
-    elif a[1].isdigit():  out = call("POST", "/click", {"id": int(a[1])})
-    else:                 out = call("POST", "/click", {"selector": a[1]})
+    if a[1] == "--text":
+        out = call("POST", "/click", {"text": a[2]})
+    elif a[1] == "--xy":
+        out = call("POST", "/click", {"x": int(a[2]), "y": int(a[3])})
+    elif a[1].isdigit():
+        out = call("POST", "/click", {"id": int(a[1])})
+    else:
+        out = call("POST", "/click", {"selector": a[1]})
 elif c == "type":
     tgt = {"id": int(a[1])} if a[1].isdigit() else {"selector": a[1]}
     out = call("POST", "/type", {**tgt, "text": a[2], "submit": "--enter" in a})
-elif c == "press":   out = call("POST", "/press", {"key": a[1]})
-elif c == "scroll":  out = call("POST", "/scroll", {"dy": int(a[1]) if len(a) > 1 else 600})
-elif c == "back":    out = call("POST", "/back", {})
-elif c == "text":    out = call("GET", "/text")
+elif c == "press":
+    out = call("POST", "/press", {"key": a[1]})
+elif c == "scroll":
+    out = call("POST", "/scroll", {"dy": int(a[1]) if len(a) > 1 else 600})
+elif c == "back":
+    out = call("POST", "/back", {})
+elif c == "text":
+    out = call("GET", "/text")
 elif c == "shot":
     files = [x for x in a[1:] if not x.startswith("--")]
     f = files[0] if files else "shot.png"
@@ -66,11 +80,27 @@ elif c == "shot":
     out = {"saved": f}
 elif c == "ext":
     sub = a[1] if len(a) > 1 else "list"
-    if sub == "list":     out = call("GET", "/extensions")
+    if sub == "list":
+        out = call("GET", "/extensions")
     elif sub == "add":
         nm = os.path.basename(a[2]).rsplit(".", 1)[0]
         out = call("POST", "/extensions?name=" + urllib.parse.quote(nm), raw_body=open(a[2], "rb").read())
-    elif sub == "remove": out = call("DELETE", "/extensions/" + a[2])
-    else: sys.exit(__doc__)
-else: sys.exit(__doc__)
+    elif sub == "remove":
+        out = call("DELETE", "/extensions/" + a[2])
+    else:
+        sys.exit(__doc__)
+elif c in ("solve-turnstile", "turnstile"):
+    if len(a) < 3:
+        sys.exit("Usage: cl solve-turnstile <sitekey> <url> [--no-inject]")
+    sitekey = a[1]
+    page_url = a[2]
+    inject = "--no-inject" not in a
+    out = call("POST", "/solve-turnstile", {
+        "sitekey": sitekey,
+        "url": page_url,
+        "inject": inject
+    })
+else:
+    sys.exit(__doc__)
+
 print(json.dumps(out, indent=2, ensure_ascii=False))
