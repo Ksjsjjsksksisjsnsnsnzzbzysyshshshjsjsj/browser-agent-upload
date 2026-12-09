@@ -2,8 +2,9 @@
 """cl - CLI for your Render browser.
 Setup:  export BROWSER_URL=https://your-app.onrender.com  BROWSER_KEY=your-secret
 Usage:
-  cl goto https://example.com
-  cl debug                    # memory + last error + active proxy
+  cl goto https://example.com        # auto-solves CF (moon.com forced)
+  cl open https://moon.com/ [f.png]  # goto + settle + screenshot
+  cl debug                    # memory + last error + proxy + solver state
   cl elements                 # list clickable things with ids
   cl click 5                  # click by id
   cl click --text "Sign in"   # click by visible text
@@ -17,12 +18,13 @@ Usage:
   cl ext add file.crx        # upload + install an extension (.crx or .zip)
   cl ext list
   cl ext remove name
+  cl proxy set <proxy>       # http://user:pass@host:port | host:port:user:pass
+  cl proxy reset             # drop the proxy, relaunch on host IP
   cl solve-iuam <url> [proxy] [--no-apply]  # cf_clearance; proxy pins the IP
-  cl proxy reset              # drop the proxy, relaunch on host IP
   cl solve-turnstile <sitekey> <url> [--no-inject]
   cl turnstile <sitekey> <url> [--no-inject]   # alias
 """
-import sys, os, json, urllib.request, urllib.parse, urllib.error
+import sys, os, json, time, urllib.request, urllib.parse, urllib.error
 
 URL = os.environ.get("BROWSER_URL", "").rstrip("/")
 KEY = os.environ.get("BROWSER_KEY", "")
@@ -54,6 +56,22 @@ def need(n, usage):
         sys.exit(f"Usage: {usage}")
 
 
+def norm_url(u):
+    """moon.com -> https://moon.com/ ; leave real schemes alone."""
+    return u if "://" in u else "https://" + u
+
+
+def gate(res):
+    """Fail loudly when the page is still behind a challenge."""
+    if res.get("cleared") is False:
+        sys.stderr.write(
+            "NOT cleared - still on the challenge page.\n"
+            "  -> set a residential proxy: cl proxy set http://user:pass@host:port\n"
+            "  -> check solver:            cl debug\n")
+        sys.exit(1)
+    return res
+
+
 a = sys.argv[1:]
 if not a: sys.exit(__doc__)
 c = a[0]
@@ -61,7 +79,17 @@ out = None
 
 if c == "goto":
     need(2, "cl goto <url>")
-    out = call("POST", "/goto", {"url": a[1]})
+    out = gate(call("POST", "/goto", {"url": norm_url(a[1])}))
+elif c == "open":
+    need(2, "cl open <url> [file.png]")
+    files = [x for x in a[2:] if not x.startswith("--")]
+    f = files[0] if files else "shot.png"
+    gate(call("POST", "/goto", {"url": norm_url(a[1])}))
+    time.sleep(1.5)
+    data = call("GET", "/screenshot", raw=True)
+    with open(f, "wb") as fh:
+        fh.write(data)
+    out = {"saved": f}
 elif c == "debug":
     out = call("GET", "/debug")
 elif c == "elements":
@@ -114,21 +142,25 @@ elif c == "ext":
         sys.exit(__doc__)
 elif c == "proxy":
     sub = a[1] if len(a) > 1 else ""
-    if sub != "reset":
-        sys.exit("Usage: cl proxy reset")
-    out = call("POST", "/proxy/reset", {})
+    if sub == "set":
+        need(3, "cl proxy set <http://user:pass@host:port | host:port:user:pass>")
+        out = call("POST", "/proxy", {"proxy": a[2]})
+    elif sub == "reset":
+        out = call("POST", "/proxy/reset", {})
+    else:
+        sys.exit("Usage: cl proxy set <proxy> | cl proxy reset")
 elif c == "solve-iuam":
     need(2, "cl solve-iuam <url> [proxy] [--no-apply]")
-    body = {"url": a[1], "apply": "--no-apply" not in a}
+    body = {"url": norm_url(a[1]), "apply": "--no-apply" not in a}
     extra = [x for x in a[2:] if not x.startswith("--")]
     if extra:
         body["proxy"] = extra[0]
-    out = call("POST", "/solve-iuam", body)
+    out = gate(call("POST", "/solve-iuam", body))
 elif c in ("solve-turnstile", "turnstile"):
     need(3, "cl solve-turnstile <sitekey> <url> [--no-inject]")
     out = call("POST", "/solve-turnstile", {
         "sitekey": a[1],
-        "url": a[2],
+        "url": norm_url(a[2]),
         "inject": "--no-inject" not in a,
     })
 else:
