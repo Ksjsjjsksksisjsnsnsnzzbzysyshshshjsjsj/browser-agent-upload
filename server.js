@@ -4,32 +4,26 @@ const { chromium } = require('playwright');
 const app = express();
 app.use(express.json());
 
-const KEY = process.env.API_KEY;
-const PORT = process.env.PORT || 3000;
-
-// ---------------------------------------------------------------- solver cfg
+// ---- hardcoded config ----
+const KEY = 'sk-br-7c4f1a92d38b6e05a1f7c2d94e8b3a61';
+const PORT = process.env.PORT || 3000;          // Render injects PORT; nothing to set
 const SOLVER = 'https://cantarellasolver.me/task';
-// env first, hardcoded fallback so it works without Render env config
-const WUWA = process.env.WUWA_API_KEY || process.env.CANTARELLA_API_KEY
-  || '70b94888b8c78839fdeb592c33a4461d';
-
-// hosts that always get an auto-solve attempt, even if detection is inconclusive
+const WUWA = '70b94888b8c78839fdeb592c33a4461d';
+const PROXY = '';                                // optional: 'http://user:pass@host:8080'
 const AUTO_SOLVE_HOSTS = ['moon.com'];
-const AUTO_CLEAR = process.env.AUTO_CLEAR !== '0';
+const AUTO_CLEAR = true;
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const CHALLENGE = /just a moment|attention required|checking your browser|verify you are human|enable javascript and cookies|cf-browser-verification|__cf_chl|cdn-cgi\/challenge-platform|ray id/i;
 
-// --- auth (everything except /health) ---
 app.use((req, res, next) => {
   if (req.path === '/health') return res.send('ok');
-  if (!KEY || req.headers.authorization !== `Bearer ${KEY}`)
+  if (req.headers.authorization !== `Bearer ${KEY}`)
     return res.status(401).json({ error: 'unauthorized' });
   next();
 });
 
-// --- extensions ---
 const fs = require('fs');
 const path = require('path');
 const AdmZip = require('adm-zip');
@@ -50,7 +44,6 @@ function crxToZipBuffer(buf) {
   throw new Error('unsupported crx version ' + ver);
 }
 
-// --- proxy ---
 let proxyCfg = null;
 let proxyRaw = null;
 
@@ -72,7 +65,6 @@ function parseProxy(raw) {
   throw new Error('unrecognized proxy format (use host:port:user:pass or http://user:pass@host:port)');
 }
 
-// --- browser ---
 let browser, ctx, page, lastError = null;
 async function closeBrowser() {
   if (ctx) await ctx.close().catch(() => {});
@@ -120,10 +112,7 @@ async function getPage() {
   return page;
 }
 
-// ------------------------------------------------------------ auto IUAM solve
-function rootDomain(hostname) {
-  return hostname.replace(/^www\./, '');
-}
+function rootDomain(h) { return h.replace(/^www\./, ''); }
 
 async function isChallenge(p, force = false) {
   try {
@@ -131,18 +120,15 @@ async function isChallenge(p, force = false) {
     const probe = await p.evaluate(
       () => `${document.title} ${(document.body && document.body.innerText || '').slice(0, 1200)}`);
     if (CHALLENGE.test(probe)) return true;
-    // force-flagged host with a suspiciously empty body = still loading a challenge
     if (force && probe.trim().length < 400) return true;
     return false;
   } catch { return false; }
 }
 
 async function solveIuam(p, url) {
-  if (!WUWA) throw new Error('WUWA_API_KEY is not set');
   const userAgent = await p.evaluate(() => navigator.userAgent);
   const body = { mode: 'iuam', url, userAgent };
   if (proxyRaw) body.proxy = proxyRaw;
-
   const r = await fetch(SOLVER, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Wuwa-Api-Key': WUWA },
@@ -157,39 +143,28 @@ async function solveIuam(p, url) {
 
 async function applyClearance(hostname, token) {
   await ctx.addCookies([{
-    name: 'cf_clearance',
-    value: token,
-    domain: '.' + rootDomain(hostname),
-    path: '/',
-    httpOnly: true,
-    secure: true,
-    sameSite: 'None'
+    name: 'cf_clearance', value: token, domain: '.' + rootDomain(hostname), path: '/',
+    httpOnly: true, secure: true, sameSite: 'None'
   }]);
 }
 
-// load -> detect -> solve -> set cookie -> reload
 async function navigate(p, url, tries = 2) {
   const u = new URL(url);
   const host = u.hostname.toLowerCase();
   const force = AUTO_SOLVE_HOSTS.some(h => host === h || host.endsWith('.' + h));
   let solved = null;
-
   for (let i = 0; i < tries; i++) {
     await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await p.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-
     if (!(await isChallenge(p, force))) return { cleared: true, attempts: i, solved };
     if (!AUTO_CLEAR) return { cleared: false, attempts: i, solved };
-
     solved = await solveIuam(p, url);
     await applyClearance(host, solved.token);
     await p.waitForTimeout(900);
   }
-
   return { cleared: !(await isChallenge(p, force)), attempts: tries, solved };
 }
 
-// ------------------------------------------------------------------- routes
 app.get('/debug', (req, res) => {
   const m = process.memoryUsage();
   res.json({
@@ -199,19 +174,16 @@ app.get('/debug', (req, res) => {
     proxy: proxyCfg ? proxyCfg.server : null,
     auto_clear: AUTO_CLEAR,
     auto_solve_hosts: AUTO_SOLVE_HOSTS,
-    solver_key_set: !!WUWA,
     last_launch_error: lastError
   });
 });
 
-// set an outbound proxy at runtime (relaunches the browser)
 app.post('/proxy', async (req, res) => {
   try {
     const raw = req.body && req.body.proxy ? String(req.body.proxy) : null;
     const cfg = parseProxy(raw);
     const changed = JSON.stringify(cfg) !== JSON.stringify(proxyCfg);
-    proxyCfg = cfg;
-    proxyRaw = cfg ? raw : null;
+    proxyCfg = cfg; proxyRaw = cfg ? raw : null;
     if (changed) await closeBrowser();
     res.json({ proxy: proxyCfg ? proxyCfg.server : null });
   } catch (e) { res.status(400).json({ error: e.message }); }
@@ -259,13 +231,11 @@ const wrap = (fn) => async (req, res) => {
 
 const info = async (p) => ({ url: p.url(), title: await p.title() });
 
-// /goto: auto-solves Cloudflare interstitials (moon.com forced)
 app.post('/goto', wrap(async (p, req, res) => {
   const url = String(req.body.url || '');
   let u;
   try { u = new URL(url); } catch { return res.status(400).json({ error: 'absolute url required' }); }
   if (!/^https?:$/.test(u.protocol)) return res.status(400).json({ error: 'http(s) only' });
-
   const r = await navigate(p, url);
   const blocked = await isChallenge(p, AUTO_SOLVE_HOSTS.some(h => u.hostname.endsWith(h)));
   res.json({ ...(await info(p)), cleared: r.cleared && !blocked, attempts: r.attempts });
@@ -338,24 +308,20 @@ app.get('/screenshot', wrap(async (p, req, res) => {
   res.type('png').send(buf);
 }));
 
-// manual IUAM solve (kept) — pins the browser to the proxy the solver uses
 app.post('/solve-iuam', async (req, res) => {
   const { url, proxy, apply = true } = req.body;
   if (!url) return res.status(400).json({ error: 'url is required' });
   let target;
   try { target = new URL(url); } catch { return res.status(400).json({ error: 'url is not a valid absolute URL' }); }
-  if (!WUWA) return res.status(500).json({ error: 'WUWA_API_KEY is not set' });
 
   let newCfg;
   try { newCfg = parseProxy(proxy); } catch (e) { return res.status(400).json({ error: e.message }); }
 
   try {
     const changed = JSON.stringify(newCfg) !== JSON.stringify(proxyCfg);
-    proxyCfg = newCfg;
-    proxyRaw = newCfg ? String(proxy).trim() : null;
+    proxyCfg = newCfg; proxyRaw = newCfg ? String(proxy).trim() : null;
     if (changed) await closeBrowser();
     const p = await getPage();
-
     const result = await solveIuam(p, url);
 
     let cleared = null;
@@ -365,7 +331,6 @@ app.post('/solve-iuam', async (req, res) => {
       await p.waitForTimeout(1500);
       cleared = !(await isChallenge(p));
     }
-
     res.json({
       token: result.token, elapsed: result.elapsed, status: result.status, cleared,
       proxy: proxyCfg ? proxyCfg.server : null, url: p.url(),
@@ -374,11 +339,9 @@ app.post('/solve-iuam', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Turnstile solver (form-field token, IP-agnostic)
 app.post('/solve-turnstile', wrap(async (p, req, res) => {
   const { sitekey, url, inject = true } = req.body;
   if (!sitekey || !url) return res.status(400).json({ error: 'sitekey and url are required' });
-  if (!WUWA) return res.status(500).json({ error: 'WUWA_API_KEY is not set' });
 
   try {
     const solverRes = await fetch(SOLVER, {
@@ -410,10 +373,8 @@ app.post('/solve-turnstile', wrap(async (p, req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// boot with env proxy if provided
-try {
-  if (process.env.PROXY) { proxyRaw = process.env.PROXY.trim(); proxyCfg = parseProxy(proxyRaw); }
-} catch (e) { console.error('bad PROXY env:', e.message); }
+try { if (PROXY) { proxyRaw = PROXY; proxyCfg = parseProxy(PROXY); } }
+catch (e) { console.error('bad PROXY constant:', e.message); }
 
 app.listen(PORT, () => console.log('browser-agent on', PORT));
 process.on('SIGTERM', async () => { await closeBrowser(); process.exit(0); });
