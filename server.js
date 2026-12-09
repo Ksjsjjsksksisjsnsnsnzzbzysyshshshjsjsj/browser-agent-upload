@@ -37,6 +37,32 @@ function crxToZipBuffer(buf) {
   throw new Error('unsupported crx version ' + ver);
 }
 
+// --- outbound proxy (pins the browser to the IP the solver used) ---
+let proxyCfg = null;
+
+function parseProxy(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+
+  // scheme form: http://user:pass@host:port  |  socks5://host:port
+  const asUrl = /^(https?|socks5):\/\/(?:([^:@/]+):([^@/]+)@)?([^:/]+):(\d+)\/?$/.exec(s);
+  if (asUrl) {
+    const [, scheme, user, pass, host, port] = asUrl;
+    const cfg = { server: `${scheme}://${host}:${port}` };
+    if (user) { cfg.username = user; cfg.password = pass; }
+    return cfg;
+  }
+
+  // colon form: host:port:user:pass  |  user:pass:host:port
+  const p = s.split(':');
+  if (p.length === 4) {
+    if (/^\d+$/.test(p[1])) return { server: `http://${p[0]}:${p[1]}`, username: p[2], password: p[3] };
+    if (/^\d+$/.test(p[3])) return { server: `http://${p[2]}:${p[3]}`, username: p[0], password: p[1] };
+  }
+
+  throw new Error('unrecognized proxy format (use host:port:user:pass or http://user:pass@host:port)');
+}
+
 // --- one shared browser + page (free tier = 512MB RAM) ---
 let browser, ctx, page, lastError = null;
 async function closeBrowser() {
@@ -54,18 +80,19 @@ async function getPage() {
       '--renderer-process-limit=1', '--js-flags=--max-old-space-size=200'
     ];
     const viewport = { width: 1280, height: 800 };
+    const launchOpts = proxyCfg ? { proxy: proxyCfg } : {};
     try {
       if (exts.length) {
         // Extensions need the heavier "new headless" mode (uses more RAM)
         args.push(`--disable-extensions-except=${exts.join(',')}`,
                   `--load-extension=${exts.join(',')}`);
         ctx = await chromium.launchPersistentContext('/tmp/profile', {
-          channel: 'chromium', headless: true, viewport, args
+          channel: 'chromium', headless: true, viewport, args, ...launchOpts
         });
         page = ctx.pages()[0] || await ctx.newPage();
       } else {
         // No extensions: light headless shell (much less memory)
-        browser = await chromium.launch({ args });
+        browser = await chromium.launch({ args, ...launchOpts });
         ctx = await browser.newContext({ viewport });
         page = await ctx.newPage();
       }
@@ -81,15 +108,23 @@ async function getPage() {
   return page;
 }
 
-// Debug: memory use + last browser launch error
+// Debug: memory use + last browser launch error + active proxy
 app.get('/debug', (req, res) => {
   const m = process.memoryUsage();
   res.json({
     rss_mb: Math.round(m.rss / 1048576),
     browser_running: !!ctx,
     extensions: listExts().map(p => path.basename(p)),
+    proxy: proxyCfg ? proxyCfg.server : null,
     last_launch_error: lastError
   });
+});
+
+// Drop the current proxy and relaunch on the host's own IP
+app.post('/proxy/reset', async (req, res) => {
+  proxyCfg = null;
+  await closeBrowser();
+  res.json({ proxy: null });
 });
 
 // List installed extensions
@@ -122,7 +157,10 @@ app.delete('/extensions/:name', async (req, res) => {
 
 const wrap = (fn) => async (req, res) => {
   try { await fn(await getPage(), req, res); }
-  catch (e) { console.error(e.message); res.status(500).json({ error: e.message }); }
+  catch (e) {
+    console.error(e.message);
+    if (!res.headersSent) res.status(500).json({ error: e.message });
+  }
 };
 
 const info = async (p) => ({ url: p.url(), title: await p.title() });
@@ -202,7 +240,9 @@ app.get('/screenshot', wrap(async (p, req, res) => {
   res.type('png').send(buf);
 }));
 
-// --- Turnstile solver via Cantarella ---
+// --- Turnstile solver via Cantarella (form-field token, IP-agnostic) ---
+// Uses wrap(), so it inherits whatever proxy is currently set. Call /proxy/reset first
+// if you need it on the host's own IP.
 app.post('/solve-turnstile', wrap(async (p, req, res) => {
   const { sitekey, url, inject = true } = req.body;
   if (!sitekey || !url) {
@@ -225,7 +265,8 @@ app.post('/solve-turnstile', wrap(async (p, req, res) => {
         mode: 'turnstile',
         sitekey,
         url
-      })
+      }),
+      signal: AbortSignal.timeout(120000)
     });
 
     const result = await solverRes.json();
@@ -243,7 +284,7 @@ app.post('/solve-turnstile', wrap(async (p, req, res) => {
           'textarea[name="cf-turnstile-response"]',
           '#cf-turnstile-response'
         ];
-        
+
         for (const sel of selectors) {
           const el = document.querySelector(sel);
           if (el) {
@@ -272,6 +313,86 @@ app.post('/solve-turnstile', wrap(async (p, req, res) => {
     res.status(500).json({ error: e.message });
   }
 }));
+
+// --- IUAM solver via Cantarella (cf_clearance cookie, IP-pinned) ---
+// No sitekey. Token is a cookie bound to the solving IP + UA, so the browser is
+// relaunched through the same proxy the solver exits from, and the cookie is applied
+// before navigating. Deliberately NOT wrapped: wrap() calls getPage() before the
+// handler runs, which would hand back a browser launched on the previous IP.
+app.post('/solve-iuam', async (req, res) => {
+  const { url, proxy, apply = true } = req.body;
+  if (!url) return res.status(400).json({ error: 'url is required' });
+
+  let target;
+  try { target = new URL(url); }
+  catch { return res.status(400).json({ error: 'url is not a valid absolute URL' }); }
+
+  const apiKey = process.env.WUWA_API_KEY || process.env.CANTARELLA_API_KEY;
+  if (!apiKey) return res.status(500).json({ error: 'WUWA_API_KEY environment variable is not set' });
+
+  let newCfg;
+  try { newCfg = parseProxy(proxy); }
+  catch (e) { return res.status(400).json({ error: e.message }); }
+
+  try {
+    // pin the browser to the solver's egress IP (or clear it for a no-proxy solve)
+    const changed = JSON.stringify(newCfg) !== JSON.stringify(proxyCfg);
+    proxyCfg = newCfg;
+    if (changed) await closeBrowser();
+    const p = await getPage();
+
+    const userAgent = await p.evaluate(() => navigator.userAgent);
+
+    const solverRes = await fetch('https://cantarellasolver.me/task', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Wuwa-Api-Key': apiKey },
+      body: JSON.stringify({
+        mode: 'iuam',
+        url,
+        userAgent,
+        ...(proxy ? { proxy } : {})
+      }),
+      signal: AbortSignal.timeout(120000)
+    });
+
+    const result = await solverRes.json();
+
+    if (result.status !== 'completed' || !result.token) {
+      return res.status(502).json({ error: 'Solver failed', details: result });
+    }
+
+    let cleared = null;
+    if (apply) {
+      await ctx.addCookies([{
+        name: 'cf_clearance',
+        value: result.token,
+        domain: target.hostname,
+        path: '/',
+        httpOnly: true,
+        secure: true,
+        sameSite: 'None'
+      }]);
+      await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      await p.waitForTimeout(1500);
+      const probe = await p
+        .evaluate(() => `${document.title} ${(document.body && document.body.innerText || '').slice(0, 400)}`)
+        .catch(() => '');
+      cleared = !/just a moment|attention required|checking your browser|verify you are human|enable javascript and cookies/i.test(probe);
+    }
+
+    res.json({
+      token: result.token,
+      elapsed: result.elapsed,
+      status: result.status,
+      cleared,
+      proxy: proxyCfg ? proxyCfg.server : null,
+      url: p.url(),
+      title: await p.title().catch(() => null)
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 
 app.listen(PORT, () => console.log('browser-agent on', PORT));
 process.on('SIGTERM', async () => { await closeBrowser(); process.exit(0); });
