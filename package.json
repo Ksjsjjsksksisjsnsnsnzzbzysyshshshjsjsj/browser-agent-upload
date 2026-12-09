@@ -1,0 +1,10 @@
+{
+  "name": "browser-agent",
+  "version": "1.0.0",
+  "main": "server.js",
+  "dependencies": {
+    "adm-zip": "0.5.16",
+    "express": "4.21.2",
+    "playwright": "1.49.0"
+  }
+}
